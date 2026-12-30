@@ -309,6 +309,12 @@ function readHuman(human) {
         required.params.every((value, index) => result.params[index] >= value) &&
         result.subjects.reduce((sum, value) => sum + value, 0) >= required.subject;
     }
+    const sRoom = human.add(offset(humanClass, 'room_')).readPointer();
+    const sGrade = human.add(offset(humanClass, 'grade_')).readS32();
+    const sClass = human.add(offset(humanClass, 'class_')).readS32();
+    result.className = !sRoom.isNull() && sGrade >= 0 && sClass >= 0
+      ? (sGrade + 1) + '年' + (sClass + 1) + '班'
+      : '未分班';
   }
   if (kind === 1) {
     result.maxLevel = teacherMaxLevel(character);

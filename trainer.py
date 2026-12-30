@@ -1,5 +1,6 @@
 import ctypes
 import queue
+import re
 import threading
 import tkinter as tk
 from tkinter import font as tkfont
@@ -154,6 +155,8 @@ class TrainerApp(tk.Tk):
         self.student_headers = {}
         self.teacher_headers = {}
         self._people_initialized = set()
+        self._tree_collapsed = {"student": set(), "teacher": set()}
+        self._tree_row_meta = {"student": {}, "teacher": {}}
         self._busy = None
         self._connected = False
         self._closing = False
@@ -205,6 +208,7 @@ class TrainerApp(tk.Tk):
         )
         self.font_base = tkfont.Font(family=family, size=9)
         self.font_heading = tkfont.Font(family=family, size=10, weight="bold")
+        self.font_people_tree = tkfont.Font(family="Microsoft YaHei UI", size=10)
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
             tkfont.nametofont(name).configure(family=family, size=9)
         style = ttk.Style(self)
@@ -217,6 +221,8 @@ class TrainerApp(tk.Tk):
         style.configure("TLabelframe.Label", background="#f5f6f8", font=self.font_heading, foreground="#1769aa")
         style.configure("TNotebook", background="#f5f6f8")
         style.configure("TNotebook.Tab", font=self.font_heading, padding=(8, 6))
+        style.configure("People.Treeview", font=self.font_people_tree, rowheight=26)
+        style.configure("People.Treeview.Heading", font=self.font_people_tree)
         style.configure("Accent.TButton", font=self.font_heading, foreground="#ffffff", background="#1769aa", padding=(12, 4))
         style.map("Accent.TButton", background=[("active", "#0d47a1"), ("disabled", "#9bb8d3")], foreground=[("disabled", "#e8edf2")])
         style.configure("Heading.TLabel", font=self.font_heading, foreground="#1769aa")
@@ -349,16 +355,15 @@ class TrainerApp(tk.Tk):
         ttk.Button(tools, text="刷新", command=self.refresh).pack(side="left")
         list_frame = ttk.Frame(left)
         list_frame.pack(fill="both", expand=True)
-        tree = ttk.Treeview(list_frame, columns=("checked", "name"), show="headings", selectmode="browse")
-        tree.heading("checked", text="选择")
-        tree.heading("name", text="学生" if kind == "student" else "老师")
-        tree.column("checked", width=48, minwidth=44, stretch=False, anchor="center")
-        tree.column("name", width=180, minwidth=130, stretch=True, anchor="w")
+        tree = ttk.Treeview(list_frame, columns=("name",), show="headings", selectmode="browse", style="People.Treeview")
+        tree.heading("name", text="▼ 展开  ☑ 勾选  名称", anchor="w")
+        tree.column("name", width=275, minwidth=210, stretch=True, anchor="w")
+        tree.tag_configure("group", background="#eef3f8")
         tree.pack(side="left", fill="both", expand=True)
         scroll = ttk.Scrollbar(list_frame, orient="vertical", command=tree.yview)
-        scroll.pack(side="left", fill="y")
+        scroll.pack(side="right", fill="y")
         tree.configure(yscrollcommand=scroll.set)
-        tree.bind("<Button-1>", lambda event: self.toggle_person(event, kind))
+        tree.bind("<Button-1>", lambda event: self.on_people_tree_click(event, kind))
         setattr(self, f"{kind}_tree", tree)
 
         right = ttk.Frame(page)
@@ -598,6 +603,10 @@ class TrainerApp(tk.Tk):
         self.checked_student_ids.clear()
         self.checked_teacher_ids.clear()
         self._people_initialized.clear()
+        for group in self._tree_collapsed.values():
+            group.clear()
+        for group in self._tree_row_meta.values():
+            group.clear()
         self.process_var.set("未连接")
         self.high_speed_var.set(False)
         self.lesson_boost_var.set("0")
@@ -652,8 +661,6 @@ class TrainerApp(tk.Tk):
         else:
             self.teacher_id = selected_id
 
-        tree = self.student_tree if kind == "student" else self.teacher_tree
-        tree.delete(*tree.get_children())
         headers = self.student_headers if kind == "student" else self.teacher_headers
         for header in headers.values():
             header.destroy()
@@ -662,16 +669,15 @@ class TrainerApp(tk.Tk):
         detail.pack_forget()
         for person in people:
             person_id = person["id"]
-            name = self._display_name(person["name"], f"{'学生' if kind == 'student' else '老师'} {person_id}")
-            tree.insert("", "end", iid=str(person_id), values=("☑" if person_id in checked else "☐", name))
             if person_id not in checked:
                 continue
             header = ttk.Button(detail.master, command=lambda k=kind, i=person_id: self.focus_person(k, i))
             header.pack(fill="x", pady=(0, 4))
             headers[person_id] = header
         self._sync_person_panels(kind)
-        if selected_id is not None:
-            tree.selection_set(str(selected_id))
+        self._render_people_tree(kind)
+        tree = self.student_tree if kind == "student" else self.teacher_tree
+        if scroll and selected_id is not None and tree.exists(str(selected_id)):
             tree.see(str(selected_id))
         if kind == "student":
             self.load_student_form()
@@ -719,27 +725,154 @@ class TrainerApp(tk.Tk):
             self.teacher_id = person_id
         self._update_people(kind, True)
 
-    def toggle_person(self, event, kind):
-        if event.widget.identify_region(event.x, event.y) not in ("cell", "tree"):
-            return "break"
-        iid = event.widget.identify_row(event.y)
-        if not iid:
-            return "break"
-        person_id = int(iid)
+    @staticmethod
+    def _grade_label(grade):
+        cn = {1: "一", 2: "二", 3: "三"}.get(grade, str(grade))
+        return f"{cn}年级"
+
+    @staticmethod
+    def _people_row_prefix(depth, is_group, is_open):
+        if not is_group:
+            return "    " * (depth + 1)
+        arrow = "▼" if is_open else "▶"
+        return "    " * depth + arrow + "  "
+
+    def _render_people_tree(self, kind):
+        tree = self.student_tree if kind == "student" else self.teacher_tree
+        people = self.snapshot["students" if kind == "student" else "teachers"]
         checked = self.checked_student_ids if kind == "student" else self.checked_teacher_ids
-        selected_id = self.student_id if kind == "student" else self.teacher_id
-        if event.widget.identify_column(event.x) == "#1" and person_id in checked:
-            checked.remove(person_id)
-            if selected_id == person_id:
-                selected_id = None
-        else:
-            checked.add(person_id)
-            selected_id = person_id
+        yview = tree.yview()[0]
+        tree.delete(*tree.get_children())
+        meta = self._tree_row_meta[kind]
+        meta.clear()
+        collapsed = self._tree_collapsed[kind]
+
+        def leaf(person):
+            label = self._display_name(person["name"], f"{'学生' if kind == 'student' else '老师'} {person['id']}")
+            if kind == "teacher":
+                homeroom = person.get("homeroom") or "未担任"
+                extra = f"顾问：{person.get('advisor', '未担任')}" if homeroom == "未担任" else homeroom
+                label = f"{label}（{extra}）"
+            return (str(person["id"]), label, None, person["id"])
+
         if kind == "student":
-            self.student_id = selected_id
+            grades = {}
+            unassigned = []
+            for person in people:
+                match = re.fullmatch(r"(\d+)年(\d+)班", person.get("className") or "")
+                if match:
+                    g, c = int(match.group(1)), int(match.group(2))
+                    grades.setdefault(g, {}).setdefault(c, []).append(person)
+                else:
+                    unassigned.append(person)
+            nodes = []
+            for g in sorted(grades):
+                classes = [
+                    (f"cls-student-{g}-{c}", f"{g}年{c}班", [leaf(p) for p in grades[g][c]], None)
+                    for c in sorted(grades[g])
+                ]
+                nodes.append((f"grp-student-{g}", self._grade_label(g), classes, None))
+            if unassigned:
+                nodes.append(("grp-student-none", "未分班", [leaf(p) for p in unassigned], None))
         else:
-            self.teacher_id = selected_id
-        self._update_people(kind, True)
+            grades = {}
+            unassigned = []
+            for person in people:
+                homeroom = person.get("homeroom") or "未担任"
+                match = re.fullmatch(r"(\d+)年(\d+)班", homeroom)
+                if match:
+                    grades.setdefault(int(match.group(1)), []).append(person)
+                else:
+                    unassigned.append(person)
+            nodes = []
+            for g in sorted(grades):
+                members = sorted(grades[g], key=lambda p: p.get("homeroom", ""))
+                nodes.append((f"grp-teacher-{g}", self._grade_label(g), [leaf(p) for p in members], None))
+            if unassigned:
+                nodes.append(("grp-teacher-unassigned", "未担任", [leaf(p) for p in unassigned], None))
+
+        def insert_node(node, parent_iid, depth):
+            iid, label, children, person_id = node
+            if children is None:
+                mark = "☑" if person_id in checked else "☐"
+                prefix = self._people_row_prefix(depth, False, False)
+                tree.insert(parent_iid, "end", iid=iid, values=(f"{prefix}{mark}  {label}",))
+                meta[iid] = (depth, mark, (person_id,), person_id, label)
+                return {person_id}
+            is_open = iid not in collapsed
+            tree.insert(parent_iid, "end", iid=iid, open=is_open, tags=("group",), values=("",))
+            member_ids = set()
+            for child in children:
+                member_ids |= insert_node(child, iid, depth + 1)
+            count = sum(1 for mid in member_ids if mid in checked)
+            mark = "☑" if member_ids and count == len(member_ids) else ("◪" if count else "☐")
+            full_label = f"{label}（{len(member_ids)}人）"
+            prefix = self._people_row_prefix(depth, True, is_open)
+            tree.item(iid, values=(f"{prefix}{mark}  {full_label}",))
+            meta[iid] = (depth, mark, tuple(sorted(member_ids)), None, full_label)
+            return member_ids
+
+        for node in nodes:
+            insert_node(node, "", 0)
+
+        selected_id = self.student_id if kind == "student" else self.teacher_id
+        if selected_id is not None and tree.exists(str(selected_id)):
+            tree.selection_set(str(selected_id))
+            tree.focus(str(selected_id))
+        tree.yview_moveto(yview)
+
+    def _toggle_tree_open(self, kind, iid):
+        tree = self.student_tree if kind == "student" else self.teacher_tree
+        yview = tree.yview()[0]
+        is_open = not bool(tree.item(iid, "open"))
+        tree.item(iid, open=is_open)
+        collapsed = self._tree_collapsed[kind]
+        if is_open:
+            collapsed.discard(iid)
+        else:
+            collapsed.add(iid)
+        depth, mark, _, _, label = self._tree_row_meta[kind][iid]
+        prefix = self._people_row_prefix(depth, True, is_open)
+        tree.item(iid, values=(f"{prefix}{mark}  {label}",))
+        tree.yview_moveto(yview)
+
+    def on_people_tree_click(self, event, kind):
+        tree = self.student_tree if kind == "student" else self.teacher_tree
+        iid = tree.identify_row(event.y)
+        if not iid or iid not in self._tree_row_meta[kind]:
+            return "break"
+        bbox = tree.bbox(iid, "#1")
+        if not bbox:
+            return "break"
+        depth, mark, member_ids, person_id, _ = self._tree_row_meta[kind][iid]
+        is_group = person_id is None
+        is_open = bool(tree.item(iid, "open")) if is_group else False
+        cell_x = bbox[0]
+        prefix = self._people_row_prefix(depth, is_group, is_open)
+        cb_start = cell_x + self.font_people_tree.measure(prefix)
+        cb_end = cb_start + self.font_people_tree.measure(mark) + 4
+        checked = self.checked_student_ids if kind == "student" else self.checked_teacher_ids
+
+        if is_group and event.x < cb_start - 2:
+            self._toggle_tree_open(kind, iid)
+            return "break"
+        if event.x <= cb_end + 2:
+            if is_group:
+                if all(mid in checked for mid in member_ids):
+                    checked.difference_update(member_ids)
+                else:
+                    checked.update(member_ids)
+                self._update_people(kind)
+            elif person_id in checked:
+                checked.remove(person_id)
+                self._update_people(kind)
+            else:
+                self.focus_person(kind, person_id)
+            return "break"
+        if is_group:
+            self._toggle_tree_open(kind, iid)
+        else:
+            self.focus_person(kind, person_id)
         return "break"
 
     def select_all_people(self, kind):
