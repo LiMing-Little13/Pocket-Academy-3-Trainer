@@ -21,8 +21,12 @@ from domain import (
     TEACHER_SUBJECT_MAX,
 )
 from game_backend import GAME_NAME, IL2CPPGame
+from misc_data import BUILDING_INFO, TROPHY_GUIDE
 
 TEACHER_SKILL_PLACEHOLDER = "请选择技能"
+
+MISC_CAT_ORDER = ((0, "环境"), (1, "设施"), (2, "特殊"), (-1, "其他/非建造菜单项"))
+MISC_RESEARCH_STATE_NAMES = {0: "未出现", 1: "已发现（可研究）", 2: "研究中", 3: "已完成研究"}
 
 
 class Tooltip:
@@ -144,8 +148,8 @@ class TrainerApp(tk.Tk):
         super().__init__()
         dpi_scale = self.winfo_fpixels("1i") / 96
         self.title("Pocket Academy 3 单机修改器")
-        self.geometry(f"{round(780 * dpi_scale)}x{round(700 * dpi_scale)}")
-        self.minsize(680, 540)
+        self.geometry(f"{round(1180 * dpi_scale)}x{round(780 * dpi_scale)}")
+        self.minsize(960, 620)
         self.worker = GameWorker()
         self.snapshot = None
         self.student_id = None
@@ -190,6 +194,14 @@ class TrainerApp(tk.Tk):
         self.item_limit_var = tk.StringVar(value="/ -")
         self.item_summary_var = tk.StringVar(value="请勾选要修改的道具")
         self.checked_item_ids = set()
+        self.misc_data = None
+        self.misc_tree_meta = {}
+        self.misc_only_missing_var = tk.BooleanVar(value=False)
+        self.misc_tree_summary_var = tk.StringVar(value="请连接游戏后切换到本页或点击“刷新建筑与奖杯”")
+        self.misc_detail_title_var = tk.StringVar(value="未选择项目")
+        self.misc_detail_status_var = tk.StringVar(value="左侧树中 ✓/“已获取”表示已解锁，“✗”/“未获取”表示尚未获取；支持多选建筑批量修改。")
+        self.misc_sel_summary_var = tk.StringVar(value="请先在左侧选择要修改的建筑")
+        self.misc_queue_var = tk.StringVar(value="原生脚本队列：未读取")
         self.tooltips = []
         self._setup_style()
         self._build_ui()
@@ -245,10 +257,15 @@ class TrainerApp(tk.Tk):
         self.notebook.add(students, text="学生")
         teachers = ttk.Frame(self.notebook, padding=8)
         self.notebook.add(teachers, text="老师")
+        misc = ttk.Frame(self.notebook, padding=8)
+        self.misc_page = misc
+        self.notebook.add(misc, text="其他杂项")
         self._build_overview(overview)
         self._build_items(item_page)
         self._build_students(students)
         self._build_teachers(teachers)
+        self._build_misc(misc)
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
         self.status_label = ttk.Label(root, textvariable=self.status_var, style="Status.Info.TLabel", relief="sunken", anchor="w", padding=6)
         self.status_label.grid(row=1, column=0, sticky="ew")
         self.status_var.trace_add("write", self._recolor_status)
@@ -471,6 +488,413 @@ class TrainerApp(tk.Tk):
         ttk.Button(self.teacher_detail, text="应用当前老师修改", style="Accent.TButton", command=self.apply_teacher).pack(anchor="w", pady=(4, 4))
         ttk.Label(self.teacher_detail, text="特殊技能同时只能装备一个；此处仅修改当前展开的老师。批量装备请用上方下拉框选择技能后点击“批量装备老师技能”。", style="Hint.TLabel", wraplength=600, justify="left").pack(anchor="w")
 
+    def _build_misc(self, page):
+        page.columnconfigure(0, weight=3)
+        page.columnconfigure(1, weight=2)
+        page.rowconfigure(0, weight=1)
+
+        left = ttk.Frame(page)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(2, weight=1)
+
+        tools = ttk.Frame(left)
+        tools.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Button(tools, text="刷新建筑与奖杯", command=lambda: self.refresh_misc()).pack(side="left")
+        ttk.Checkbutton(tools, text="仅显示未获取/未达成", variable=self.misc_only_missing_var, command=self.render_misc_tree).pack(side="left", padx=(10, 0))
+        ttk.Button(tools, text="全展开", command=lambda: self._set_misc_tree_open(True)).pack(side="left", padx=(10, 4))
+        ttk.Button(tools, text="全折叠", command=lambda: self._set_misc_tree_open(False)).pack(side="left")
+
+        ttk.Label(
+            left,
+            text="左列名称带 ✓ 为已获取、✗ 为未获取；支持 Ctrl/Shift 多选建筑。点选后在右侧 Tab 标签页查看条件详解或修改。",
+            style="Hint.TLabel",
+            wraplength=640,
+            justify="left",
+        ).grid(row=1, column=0, sticky="ew", pady=(0, 4))
+
+        tree_frame = ttk.Frame(left)
+        tree_frame.grid(row=2, column=0, sticky="nsew")
+        tree_frame.columnconfigure(0, weight=1)
+        tree_frame.rowconfigure(0, weight=1)
+        self.misc_tree = ttk.Treeview(
+            tree_frame,
+            columns=("state", "cond"),
+            show="tree headings",
+            selectmode="extended",
+        )
+        self.misc_tree.heading("#0", text="名称")
+        self.misc_tree.heading("state", text="状态")
+        self.misc_tree.heading("cond", text="获取条件摘要 / 进度")
+        self.misc_tree.column("#0", width=215, minwidth=130, stretch=False, anchor="w")
+        self.misc_tree.column("state", width=72, minwidth=64, stretch=False, anchor="center")
+        self.misc_tree.column("cond", width=350, minwidth=180, stretch=True, anchor="w")
+        self.misc_tree.tag_configure("missing", foreground="#b71c1c")
+        self.misc_tree.tag_configure("owned", foreground="#374151")
+        self.misc_tree.tag_configure("group", background="#eef3f8")
+        self.misc_tree.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.misc_tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.misc_tree.configure(yscrollcommand=scroll.set)
+        self.misc_tree.bind("<<TreeviewSelect>>", self._on_misc_tree_select)
+        ttk.Label(left, textvariable=self.misc_tree_summary_var, style="Hint.TLabel").grid(row=3, column=0, sticky="w", pady=(6, 0))
+
+        right = ttk.Frame(page)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(2, weight=1)
+
+        head = ttk.LabelFrame(right, text="当前查看 / 选中说明", padding=8)
+        head.grid(row=0, column=0, sticky="ew")
+        head.columnconfigure(0, weight=1)
+        ttk.Label(head, textvariable=self.misc_detail_title_var, style="Heading.TLabel", wraplength=460, justify="left").grid(row=0, column=0, sticky="ew")
+        ttk.Label(head, textvariable=self.misc_detail_status_var, style="Hint.TLabel", wraplength=460, justify="left").grid(row=1, column=0, sticky="ew", pady=(4, 0))
+
+        self.misc_right_nb = ttk.Notebook(right)
+        self.misc_right_nb.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
+
+        tab_detail = ttk.Frame(self.misc_right_nb, padding=6)
+        tab_detail.columnconfigure(0, weight=1)
+        tab_detail.rowconfigure(0, weight=1)
+        self.misc_right_nb.add(tab_detail, text="条件与达成说明")
+        self.misc_detail_text = tk.Text(tab_detail, wrap="word", font=self.font_base, state="disabled", background="#ffffff", relief="solid", borderwidth=1)
+        self.misc_detail_text.grid(row=0, column=0, sticky="nsew")
+        detail_scroll = ttk.Scrollbar(tab_detail, orient="vertical", command=self.misc_detail_text.yview)
+        detail_scroll.grid(row=0, column=1, sticky="ns")
+        self.misc_detail_text.configure(yscrollcommand=detail_scroll.set)
+
+        tab_edit = ttk.Frame(self.misc_right_nb, padding=8)
+        self.misc_right_nb.add(tab_edit, text="建筑获取修改")
+        tab_edit.columnconfigure(0, weight=1)
+
+        sel_box = ttk.LabelFrame(tab_edit, text="选中的建筑", padding=10)
+        sel_box.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        ttk.Label(sel_box, textvariable=self.misc_sel_summary_var, wraplength=460, justify="left").pack(fill="x")
+
+        direct_box = ttk.LabelFrame(tab_edit, text="1. 修改获取状态（直接写数据字段）", padding=10)
+        direct_box.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        direct_btns = ttk.Frame(direct_box)
+        direct_btns.pack(fill="x")
+        ttk.Button(direct_btns, text="直接设为已获取", command=lambda: self.apply_misc_state(True)).pack(side="left", padx=(0, 8))
+        ttk.Button(direct_btns, text="设为未获取", command=lambda: self.apply_misc_state(False)).pack(side="left")
+        ttk.Label(
+            direct_box,
+            text="直接写入建筑的 state_（0=未发现/未获取，1=已发现/已获取）与 _new_ 标记（与游戏 ChangeState 写入字段一致），立即影响建造菜单显示，不弹窗、不修改游戏代码。",
+            style="Hint.TLabel",
+            wraplength=460,
+            justify="left",
+        ).pack(fill="x", pady=(6, 0))
+
+        native_box = ttk.LabelFrame(tab_edit, text="2. 原生方式获取（游戏内正弹窗）", padding=10)
+        native_box.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        ttk.Button(native_box, text="原生方式获取选中建筑（游戏弹窗）", style="Accent.TButton", command=self.apply_misc_native).pack(anchor="w")
+        ttk.Label(
+            native_box,
+            text="按游戏研究/事件的相同方式执行原生「建築(id)」脚本，由游戏主线程亲自弹出游戏原生新建筑窗口（TYPE_NEW_BUILD）；你在游戏中关闭该窗口时，游戏自己完成正式解锁。仅处理当前未获取建筑（已获取的自动跳过，避免重复发放）。",
+            style="Hint.TLabel",
+            wraplength=460,
+            justify="left",
+        ).pack(fill="x", pady=(6, 0))
+        queue_row = ttk.Frame(native_box)
+        queue_row.pack(fill="x", pady=(8, 0))
+        ttk.Button(queue_row, text="刷新状态与队列", command=lambda: self.refresh_misc()).pack(side="left")
+        ttk.Label(native_box, textvariable=self.misc_queue_var, style="Hint.TLabel", wraplength=460, justify="left").pack(fill="x", pady=(6, 0))
+
+        ttk.Label(
+            tab_edit,
+            text="安全说明：首次写入前自动备份存档；以上方式均不修改游戏机器码或游戏文件。奖杯/成就仅展示条件说明，不提供直接修改完成状态。",
+            style="Hint.TLabel",
+            wraplength=460,
+            justify="left",
+        ).grid(row=3, column=0, sticky="ew", pady=(4, 0))
+
+    def _set_misc_detail_text(self, text):
+        self.misc_detail_text.configure(state="normal")
+        self.misc_detail_text.delete("1.0", "end")
+        self.misc_detail_text.insert("1.0", text)
+        self.misc_detail_text.configure(state="disabled")
+
+    def _set_misc_tree_open(self, is_open):
+        for item in self.misc_tree.get_children():
+            self._open_misc_recursive(item, is_open)
+
+    def _open_misc_recursive(self, item, is_open):
+        self.misc_tree.item(item, open=is_open)
+        for child in self.misc_tree.get_children(item):
+            self._open_misc_recursive(child, is_open)
+
+    def _on_notebook_tab_changed(self, _event=None):
+        if self._closing or self._busy is not None or not self._connected:
+            return
+        try:
+            current = self.nametowidget(self.notebook.select())
+        except (tk.TclError, KeyError):
+            return
+        if current is self.misc_page:
+            self.refresh_misc(quiet=True)
+
+    @staticmethod
+    def _clean_misc_text(text, goal=None, line_break="\n"):
+        if not text:
+            return ""
+        s = text.replace("<br/>", line_break).replace("<br>", line_break)
+        if goal is not None:
+            s = s.replace("<0>", str(goal))
+        s = s.replace("<name>", "学生")
+        s = re.sub(r"<[^>]+>", "", s)
+        s = "".join(ch for ch in s if ord(ch) >= 32 or ch == "\n")
+        if line_break == " ":
+            s = re.sub(r"\s+", " ", s)
+        return s.strip()
+
+    def _update_misc_queue_label(self):
+        if not self.misc_data:
+            self.misc_queue_var.set("原生脚本队列：未读取")
+            return
+        q = self.misc_data.get("queue", {})
+        queued = q.get("queued", -1)
+        top_label = q.get("topLabel", "未知")
+        if q.get("topIsGameForm"):
+            tip = "当前游戏处于校园主界面，入队的原生脚本会立即执行并弹出原生窗口。"
+        else:
+            tip = f"当前游戏顶层窗口为 {top_label}（非校园主界面）。已入队脚本会安全等待；关闭游戏内当前窗口并返回校园主界面后自动执行弹窗。"
+        self.misc_queue_var.set(f"原生脚本队列中待执行数：{queued}。{tip}")
+
+    def refresh_misc(self, quiet=False):
+        def done(data):
+            self.misc_data = data
+            self.render_misc_tree()
+            self._update_misc_queue_label()
+            self._update_misc_detail_for_selection()
+            if not quiet:
+                b_missing = sum(1 for b in data["buildings"] if b["state"] == 0)
+                t_missing = sum(1 for t in data["trophies"] if not t["complete"])
+                self.status_var.set(f"已刷新建筑与奖杯：未获取建筑 {b_missing} 项，未达成奖杯 {t_missing} 项")
+        self._submit("刷新建筑与奖杯", lambda game: game.read_misc(), done, quiet=quiet, background=quiet)
+
+    def render_misc_tree(self):
+        tree = self.misc_tree
+        yview = tree.yview()[0]
+        selected = set(tree.selection())
+        tree.delete(*tree.get_children())
+        self.misc_tree_meta.clear()
+        if not self.misc_data:
+            tree.insert("", "end", iid="misc-placeholder", text="尚未读取数据", values=("", ""))
+            return
+
+        only_missing = self.misc_only_missing_var.get()
+        buildings = self.misc_data.get("buildings", [])
+        b_total_missing = sum(1 for b in buildings if b["state"] == 0)
+        b_root = tree.insert("", "end", iid="grp-b-all", text=f"建筑（未获取 {b_total_missing} / 共 {len(buildings)}）", open=True, tags=("group",), values=("", "按游戏建造分类"))
+        self.misc_tree_meta["grp-b-all"] = {}
+
+        groups = {}
+        for b in buildings:
+            groups.setdefault(b.get("cat", -1), []).append(b)
+        cat_order = [k for k, _ in MISC_CAT_ORDER] + sorted(k for k in groups if k not in {x[0] for x in MISC_CAT_ORDER})
+        cat_names = dict(MISC_CAT_ORDER)
+
+        for cat in cat_order:
+            items = groups.get(cat, [])
+            if not items:
+                continue
+            items_sorted = sorted(items, key=lambda x: x["id"])
+            visible = [b for b in items_sorted if (not only_missing or b["state"] == 0)]
+            miss_cnt = sum(1 for b in items_sorted if b["state"] == 0)
+            if not visible:
+                continue
+            gname = "其他/底材" if cat == -1 else cat_names.get(cat, f"其他分类 {cat}")
+            giid = f"grp-b-cat-{cat}"
+            tree.insert(b_root, "end", iid=giid, text=f"{gname}（未获取 {miss_cnt} / {len(items_sorted)}）", open=(miss_cnt > 0 or only_missing), tags=("group",), values=("", ""))
+            self.misc_tree_meta[giid] = {}
+            for b in visible:
+                bid = b["id"]
+                info = BUILDING_INFO.get(bid, {})
+                unlocked = b["state"] != 0
+                name = self._display_name(b["name"], f"建筑 {bid}")
+                mark = "✓ " if unlocked else "✗ "
+                state_txt = "已获取" if unlocked else "未获取"
+                cond = info.get("summary", "解锁状态见详情")
+                tree.insert(giid, "end", iid=f"b-{bid}", text=mark + name, values=(state_txt, cond), tags=("owned" if unlocked else "missing",))
+                self.misc_tree_meta[f"b-{bid}"] = {"kind": "building", "id": bid}
+
+        trophies = sorted(self.misc_data.get("trophies", []), key=lambda t: (t.get("sort", 0), t["id"]))
+        t_total_missing = sum(1 for t in trophies if not t["complete"])
+        t_visible = [t for t in trophies if (not only_missing or not t["complete"])]
+        if t_visible:
+            t_root = tree.insert("", "end", iid="grp-t-all", text=f"奖杯/成就（未达成 {t_total_missing} / 共 {len(trophies)}）", open=True, tags=("group",), values=("", "奖杯条件说明"))
+            self.misc_tree_meta["grp-t-all"] = {}
+            for t in trophies:
+                if t not in t_visible:
+                    continue
+                tid = t["id"]
+                done_flag = t["complete"]
+                cond = self._clean_misc_text(t.get("explain", ""), t.get("goal"), line_break="")
+                name = self._display_name(t["name"], f"奖杯 {tid}")
+                tree.insert(
+                    t_root,
+                    "end",
+                    iid=f"t-{tid}",
+                    text=("✓ " if done_flag else "✗ ") + name,
+                    values=("已达成" if done_flag else "未达成", f"{cond}（{t['current']}/{t['goal']}）"),
+                    tags=("owned" if done_flag else "missing",),
+                )
+                self.misc_tree_meta[f"t-{tid}"] = {"kind": "trophy", "id": tid}
+
+        valid_sel = [iid for iid in selected if tree.exists(iid)]
+        if valid_sel:
+            tree.selection_set(valid_sel)
+        tree.yview_moveto(yview)
+        self.misc_tree_summary_var.set(f"建筑未获取 {b_total_missing}/{len(buildings)} · 奖杯未达成 {t_total_missing}/{len(trophies)} · 当前显示 {'仅未获取项' if only_missing else '全部项'}")
+        self._update_misc_detail_for_selection()
+
+    def _on_misc_tree_select(self, _event=None):
+        self._update_misc_detail_for_selection()
+
+    def _selected_misc_ids(self):
+        building_ids = []
+        trophy_ids = []
+        for iid in self.misc_tree.selection():
+            meta = self.misc_tree_meta.get(iid) or {}
+            if meta.get("kind") == "building":
+                if meta["id"] not in building_ids:
+                    building_ids.append(meta["id"])
+            elif meta.get("kind") == "trophy":
+                if meta["id"] not in trophy_ids:
+                    trophy_ids.append(meta["id"])
+        return building_ids, trophy_ids
+
+    def _update_misc_detail_for_selection(self):
+        if not self.misc_data:
+            return
+        building_ids, trophy_ids = self._selected_misc_ids()
+        by_b = {b["id"]: b for b in self.misc_data.get("buildings", [])}
+        by_t = {t["id"]: t for t in self.misc_data.get("trophies", [])}
+
+        if building_ids:
+            names = [self._display_name(by_b[i]["name"], f"建筑 {i}") for i in building_ids if i in by_b]
+            shown = "、".join(names[:6]) + (f" 等 {len(names)} 个" if len(names) > 6 else "")
+            extra = f"（另选中了 {len(trophy_ids)} 个奖杯，不参与修改）" if trophy_ids else ""
+            self.misc_sel_summary_var.set(f"已选中 {len(building_ids)} 个建筑：{shown}{extra}")
+        elif trophy_ids:
+            self.misc_sel_summary_var.set("当前选中的是奖杯/成就。奖杯仅提供条件与达成说明；如需修改建筑，请在左侧选择建筑。")
+        else:
+            self.misc_sel_summary_var.set("请先在左侧选择要修改的建筑（可多选）")
+
+        # Choose focused item for detail pane
+        focus = self.misc_tree.focus()
+        meta = self.misc_tree_meta.get(focus) or {}
+        if meta.get("kind") == "building":
+            b = by_b.get(meta["id"])
+            if b is None:
+                return
+            self._show_misc_building_detail(b, by_b)
+        elif meta.get("kind") == "trophy":
+            t = by_t.get(meta["id"])
+            if t is None:
+                return
+            self._show_misc_trophy_detail(t)
+        elif building_ids and building_ids[0] in by_b:
+            self._show_misc_building_detail(by_b[building_ids[0]], by_b)
+        elif trophy_ids and trophy_ids[0] in by_t:
+            self._show_misc_trophy_detail(by_t[trophy_ids[0]])
+
+    def _show_misc_building_detail(self, b, by_b):
+        bid = b["id"]
+        info = BUILDING_INFO.get(bid, {"summary": "暂无静态条件摘要", "detail": "该建筑暂无预置条件详情。", "researchIdx": [], "researchLabels": []})
+        cat_names = dict(MISC_CAT_ORDER)
+        name = self._display_name(b["name"], f"建筑 {bid}")
+        unlocked = b["state"] != 0
+        self.misc_detail_title_var.set(f"建筑：{name}（ID {bid}）")
+        self.misc_detail_status_var.set(f"状态：{'已获取（state_=1）' if unlocked else '未获取（state_=0）'} · 分类：{cat_names.get(b.get('cat'), str(b.get('cat')))}")
+
+        live_lines = [
+            f"当前建筑获取状态：{'已获取 / 已解锁' if unlocked else '未获取 / 未解锁'}（state_={b['state']}，_new_={b['isNew']}，acquired_={b.get('acquired', 0)}）",
+        ]
+        r_states = self.misc_data.get("researchStates", [])
+        for idx, rname in zip(info.get("researchIdx", []), info.get("researchLabels", [])):
+            if 0 <= idx < len(r_states):
+                st = r_states[idx]
+                st_name = MISC_RESEARCH_STATE_NAMES.get(st, f"状态值 {st}")
+                live_lines.append(f"关联研究要求「{rname}」当前研究状态：{st_name}")
+        live_lines.append("提示：直接修改「设为已获取」后建造菜单立即可建；「原生方式获取」则由游戏弹出原生新建筑窗口，关闭窗口时游戏正式解锁。")
+
+        text = (
+            "【获取条件摘要】\n"
+            + info.get("summary", "")
+            + "\n\n【当前存档实时状态】\n"
+            + "\n".join(live_lines)
+            + "\n\n"
+            + info.get("detail", "")
+        )
+        self._set_misc_detail_text(text)
+
+    def _show_misc_trophy_detail(self, t):
+        tid = t["id"]
+        name = self._display_name(t["name"], f"奖杯 {tid}")
+        goal = t.get("goal", 0)
+        explain_clean = self._clean_misc_text(t.get("explain", ""), goal, line_break="")
+        complete_clean = self._clean_misc_text(t.get("completeText", ""), goal, line_break="")
+        guide = TROPHY_GUIDE.get(tid, "按照游戏内条件说明完成对应目标即可达成。")
+        guide = guide.replace("goal", str(goal)).replace("current", str(t.get("current", 0)))
+        self.misc_detail_title_var.set(f"奖杯/成就：{name}（ID {tid}）")
+        self.misc_detail_status_var.set(f"状态：{'已达成' if t['complete'] else '未达成'} · 游戏内进度计数：{t['current']} / {goal}")
+        text = (
+            f"【奖杯/成就名称】\n{name}\n\n"
+            f"【游戏内获取条件说明】\n{explain_clean}\n\n"
+            f"【当前进度】\n计数：{t['current']} / {goal} · 达成状态：{'已达成' if t['complete'] else '未达成'}\n\n"
+            f"【达成后的游戏内文本】\n{complete_clean}\n\n"
+            f"【详细说明：如何达成该条件】\n{guide}\n\n"
+            "【备注】\n本页对奖杯/成就只做条件说明与进度查看，不直接篡改其达成标记，以避免影响游戏内奖励或平台成就统计。可通过修改器其他分页辅助提升学生、老师或资源后正常游玩达成。"
+        )
+        self._set_misc_detail_text(text)
+
+    def apply_misc_state(self, unlocked):
+        building_ids, _ = self._selected_misc_ids()
+        if not building_ids:
+            self.status_var.set("请先在左侧树中选择一个或多个建筑")
+            return
+        if len(building_ids) > 200:
+            self.status_var.set("单次最多直接修改 200 项建筑，请分批操作")
+            return
+
+        def done(data):
+            self.misc_data = data
+            self.render_misc_tree()
+            self._update_misc_queue_label()
+            self.status_var.set(f"已成功将 {len(building_ids)} 项建筑设为{'已获取' if unlocked else '未获取'}并回读验证")
+        self._submit(f"建筑设为{'已获取' if unlocked else '未获取'}", lambda game: game.set_buildings_unlocked(building_ids, unlocked), done)
+
+    def apply_misc_native(self):
+        building_ids, _ = self._selected_misc_ids()
+        if not building_ids:
+            self.status_var.set("请先在左侧树中选择一个或多个未获取的建筑")
+            return
+        if len(building_ids) > 30:
+            self.status_var.set("原生弹窗方式单次最多 30 项建筑，请分批选择后重试")
+            return
+
+        def done(data):
+            queued = data.pop("nativeQueued", 0)
+            skipped = data.pop("nativeSkipped", 0)
+            data.pop("nativeTexts", None)
+            self.misc_data = data
+            self.render_misc_tree()
+            self._update_misc_queue_label()
+            if queued == 0:
+                self.status_var.set(f"所选 {skipped} 项建筑均已获取，已自动跳过以避免重复发放")
+            else:
+                q = data.get("queue", {})
+                suffix = "" if q.get("topIsGameForm") else f"（当前游戏前台为 {q.get('topLabel', '其他窗口')}，返回校园主界面后自动弹窗）"
+                self.status_var.set(f"已提交 {queued} 项原生解锁脚本（跳过已获取 {skipped} 项），游戏将弹出原生窗口{suffix}")
+            self.after(1500, lambda: self._auto_poll_misc_once())
+            self.after(4000, lambda: self._auto_poll_misc_once())
+        self._submit("原生方式解锁建筑", lambda game: game.unlock_buildings_native(building_ids), done)
+
+    def _auto_poll_misc_once(self):
+        if self._connected and not self._closing and self._busy is None:
+            self.refresh_misc(quiet=True)
+
     def add_help(self, parent, text):
         label = ttk.Label(parent, text="？", foreground="#1769aa", cursor="question_arrow", takefocus=1)
         self.tooltips.append(Tooltip(label, text))
@@ -620,6 +1044,15 @@ class TrainerApp(tk.Tk):
         self.item_value_var.set("")
         self.item_limit_var.set("/ -")
         self.item_summary_var.set("请勾选要修改的道具")
+        self.misc_data = None
+        self.misc_tree_meta.clear()
+        self.misc_tree.delete(*self.misc_tree.get_children())
+        self.misc_tree_summary_var.set("请连接游戏后切换到本页或点击“刷新建筑与奖杯”")
+        self.misc_detail_title_var.set("未选择项目")
+        self.misc_detail_status_var.set("连接游戏后显示建筑与奖杯的获取状态。")
+        self.misc_sel_summary_var.set("请先在左侧选择要修改的建筑")
+        self.misc_queue_var.set("原生脚本队列：未读取")
+        self._set_misc_detail_text("尚未读取数据。请连接游戏后点击“刷新建筑与奖杯”，或从其他分页切换回本页自动刷新。")
 
     def refresh(self):
         def done(state):

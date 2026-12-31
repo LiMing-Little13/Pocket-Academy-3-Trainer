@@ -42,7 +42,10 @@ const api = {
   arrayLength: fn('il2cpp_array_length', 'uint', ['pointer']),
   threadAttach: fn('il2cpp_thread_attach', 'pointer', ['pointer']),
   classMethod: fn('il2cpp_class_get_method_from_name', 'pointer', ['pointer', 'pointer', 'int']),
-  runtimeInvoke: fn('il2cpp_runtime_invoke', 'pointer', ['pointer', 'pointer', 'pointer', 'pointer'])
+  runtimeInvoke: fn('il2cpp_runtime_invoke', 'pointer', ['pointer', 'pointer', 'pointer', 'pointer']),
+  objectNew: fn('il2cpp_object_new', 'pointer', ['pointer']),
+  arrayNew: fn('il2cpp_array_new', 'pointer', ['pointer', 'uint32']),
+  classElementClass: fn('il2cpp_class_get_element_class', 'pointer', ['pointer'])
 };
 const domain = api.domainGet();
 api.threadAttach(domain);
@@ -71,6 +74,17 @@ const itemClass = findClass('data', 'ItemData');
 const skillClass = findClass('data', 'SkillData');
 const jobClass = findClass('data', 'JobData');
 const storeClass = findClass('game', 'Store');
+const chipModelClass = findClass('data', 'ChipModel');
+const trophyDataClass = findClass('data', 'TrophyData');
+const researchDataClass = findClass('data', 'ResearchData');
+const scriptDataClass = findClass('kairo.framework.script', 'ScriptData');
+const scriptCodeClass = findClass('kairo.framework.script', 'ScriptCode');
+const formulaDataClass = findClass('kairo.framework.formula', 'FormulaData');
+const delayScriptClass = findClass('kairo.framework.script', 'DelayScript');
+const scriptEngineClass = findClass('kairo.framework.script', 'ScriptEngine');
+const formManagerClass = findClass('kairo.framework.form', 'FormManager');
+const subFormClass = findClass('form', 'SubForm');
+const int32Class = findClass('System', 'Int32');
 const fieldCache = new Map();
 const methodCache = new Map();
 function qualifiedName(klass) {
@@ -632,6 +646,321 @@ function applyTeacherSkill(changes) {
   }
   return readHuman(human);
 }
+
+function chipDataArray() {
+  const array = staticObject(chipModelClass, 'data_');
+  if (array.isNull()) throw new Error('建筑模型列表尚未初始化');
+  return array;
+}
+function listLayout(listObj) {
+  const k = api.objectClass(listObj);
+  return {
+    items: offset(k, '_items'),
+    size: offset(k, '_size'),
+    ver: offset(k, '_version')
+  };
+}
+function scriptQueueInfo() {
+  let queued = -1;
+  let topIsGameForm = false;
+  let topLabel = '未知';
+  try {
+    const seInst = staticObject(scriptEngineClass, 'instance_');
+    if (!seInst.isNull()) {
+      const dl = seInst.add(offset(scriptEngineClass, 'delayScripts_')).readPointer();
+      if (!dl.isNull()) queued = dl.add(listLayout(dl).size).readS32();
+    }
+  } catch (_e) {}
+  try {
+    const fm = invokeObject0(formManagerClass, NULL, 'GetInstance');
+    if (!fm.isNull()) {
+      const top = invokeObject0(api.objectClass(fm), fm, 'GetTopForm');
+      if (!top.isNull()) {
+        topLabel = text(api.className(api.objectClass(top)));
+        topIsGameForm = topLabel === 'GameForm';
+        if (topLabel === 'SubForm') {
+          const tp = top.add(offset(subFormClass, 'type_')).readPointer();
+          const known = ['TYPE_NEW_BUILD', 'TYPE_MAIN_MENU', 'TYPE_DIALOG', 'TYPE_EVENT', 'TYPE_PRESENT'];
+          for (const nm of known) {
+            const tid = staticObject(subFormClass, nm);
+            if (!tid.isNull() && tp.equals(tid)) {
+              topLabel = 'SubForm(' + nm + ')';
+              break;
+            }
+          }
+        }
+      } else {
+        topLabel = '无';
+      }
+    }
+  } catch (e) {
+    topLabel = '读取失败: ' + String(e);
+  }
+  return {queued, topIsGameForm, topLabel};
+}
+function readMisc() {
+  const buildings = [];
+  const cmArray = chipDataArray();
+  const cmLen = api.arrayLength(cmArray);
+  const cId = offset(chipModelClass, '_id_');
+  const cName = offset(chipModelClass, '_name_');
+  const cState = offset(chipModelClass, 'state_');
+  const cNew = offset(chipModelClass, '_new_');
+  const cAcq = offset(chipModelClass, 'acquired_');
+  const cCat = offset(chipModelClass, 'buildCategory_');
+  const cType = offset(chipModelClass, 'type_');
+  for (let i = 0; i < cmLen; i++) {
+    const o = cmArray.add(16 + i * POINTER).readPointer();
+    if (o.isNull()) continue;
+    buildings.push({
+      id: o.add(cId).readS32(),
+      name: managedString(o.add(cName).readPointer()),
+      state: o.add(cState).readS32(),
+      isNew: o.add(cNew).readU8(),
+      acquired: o.add(cAcq).readU8(),
+      cat: o.add(cCat).readS32(),
+      type: o.add(cType).readS32()
+    });
+  }
+  const trophies = [];
+  const tdArray = staticObject(trophyDataClass, 'data_');
+  if (!tdArray.isNull()) {
+    const tLen = api.arrayLength(tdArray);
+    const tId = offset(trophyDataClass, '_id_');
+    const tSort = offset(trophyDataClass, '_sort_');
+    const tName = offset(trophyDataClass, '_name_');
+    const tExp = offset(trophyDataClass, 'explainText_');
+    const tComp = offset(trophyDataClass, 'completeText_');
+    const tDone = offset(trophyDataClass, 'isComplete_');
+    const tCur = offset(trophyDataClass, 'current_');
+    const tGoal = offset(trophyDataClass, 'goal_');
+    for (let i = 0; i < tLen; i++) {
+      const o = tdArray.add(16 + i * POINTER).readPointer();
+      if (o.isNull()) continue;
+      trophies.push({
+        id: o.add(tId).readS32(),
+        sort: o.add(tSort).readS32(),
+        name: managedString(o.add(tName).readPointer()),
+        explain: managedString(o.add(tExp).readPointer()),
+        completeText: managedString(o.add(tComp).readPointer()),
+        complete: o.add(tDone).readU8() !== 0,
+        current: o.add(tCur).readS32(),
+        goal: o.add(tGoal).readS32()
+      });
+    }
+  }
+  const researchStates = [];
+  const rdArray = staticObject(researchDataClass, 'data_');
+  if (!rdArray.isNull()) {
+    const rLen = api.arrayLength(rdArray);
+    const rState = offset(researchDataClass, 'state_');
+    for (let i = 0; i < rLen; i++) {
+      const o = rdArray.add(16 + i * POINTER).readPointer();
+      researchStates.push(o.isNull() ? -1 : o.add(rState).readS32());
+    }
+  }
+  return {buildings, trophies, researchStates, queue: scriptQueueInfo()};
+}
+function validateIdList(ids, maximum) {
+  if (!Array.isArray(ids) || !ids.length) throw new Error('请先选择要操作的建筑');
+  if (ids.length > maximum) throw new Error('单次最多操作 ' + maximum + ' 项建筑，请分批操作');
+  const seen = new Set();
+  for (const id of ids) {
+    if (!Number.isInteger(id)) throw new Error('建筑 ID 无效');
+    seen.add(id);
+  }
+  return Array.from(seen);
+}
+function applyBuildingState(changes) {
+  if (!changes || typeof changes.unlocked !== 'boolean') throw new Error('目标获取状态无效');
+  const wanted = new Set(validateIdList(changes.ids, 200));
+  const cmArray = chipDataArray();
+  const cmLen = api.arrayLength(cmArray);
+  const idOff = offset(chipModelClass, '_id_');
+  const stOff = offset(chipModelClass, 'state_');
+  const newOff = offset(chipModelClass, '_new_');
+  const targets = [];
+  const found = new Set();
+  for (let i = 0; i < cmLen; i++) {
+    const o = cmArray.add(16 + i * POINTER).readPointer();
+    if (o.isNull()) continue;
+    const id = o.add(idOff).readS32();
+    if (wanted.has(id) && !found.has(id)) {
+      found.add(id);
+      targets.push(o);
+    }
+  }
+  if (found.size !== wanted.size) throw new Error('部分建筑 ID 未在游戏列表中找到，本次未写入');
+  const targetState = changes.unlocked ? 1 : 0;
+  for (const o of targets) {
+    o.add(stOff).writeS32(targetState);
+    o.add(newOff).writeU8(changes.unlocked ? 1 : 0);
+  }
+  for (const o of targets) {
+    if (o.add(stOff).readS32() !== targetState) throw new Error('建筑获取状态写入后回读校验失败');
+  }
+  return readMisc();
+}
+let nativeBuildTemplate = null;
+function initNativeBuildTemplate() {
+  const rdArray = staticObject(researchDataClass, 'data_');
+  if (rdArray.isNull()) throw new Error('研究数据列表尚未初始化');
+  const rExecs = offset(researchDataClass, 'execsScript_');
+  const rItem = offset(researchDataClass, 'item_');
+  const sdCodes = offset(scriptDataClass, 'Codes');
+  const scFormula = offset(scriptCodeClass, 'formula_');
+  const fdContents = offset(formulaDataClass, 'Contents');
+  const n = api.arrayLength(rdArray);
+  for (let i = 0; i < n; i++) {
+    const ro = rdArray.add(16 + i * POINTER).readPointer();
+    if (ro.isNull()) continue;
+    const sd = ro.add(rExecs).readPointer();
+    if (sd.isNull()) continue;
+    const codes = sd.add(sdCodes).readPointer();
+    if (codes.isNull() || api.arrayLength(codes) < 1) continue;
+    const sc0 = codes.add(16).readPointer();
+    if (sc0.isNull()) continue;
+    const fd = sc0.add(scFormula).readPointer();
+    const contents = fd.add(fdContents).readPointer();
+    if (contents.isNull() || api.arrayLength(contents) < 1) continue;
+    const c0 = contents.add(16).readPointer();
+    const ck = api.objectClass(c0);
+    const vOff = offset(ck, 'Value');
+    if (c0.add(vOff).readS32() !== 5) continue;
+    const alist = c0.add(offset(ck, 'Arguments')).readPointer();
+    if (alist.isNull()) continue;
+    const lo = listLayout(alist);
+    const items = alist.add(lo.items).readPointer();
+    const argFd = items.add(16).readPointer();
+    const argC = argFd.add(fdContents).readPointer();
+    const litNode = argC.add(16).readPointer();
+    if (litNode.add(offset(api.objectClass(litNode), 'Value')).readS32() !== ro.add(rItem).readS32()) continue;
+    nativeBuildTemplate = sc0;
+    return;
+  }
+  throw new Error('未找到原生建築脚本模板');
+}
+function buildChipScriptData(chipId) {
+  if (nativeBuildTemplate === null) initNativeBuildTemplate();
+  const scFormula = offset(scriptCodeClass, 'formula_');
+  const fdContents = offset(formulaDataClass, 'Contents');
+  function cloneFd(fd) {
+    if (fd.isNull()) return NULL;
+    const out = api.objectNew(formulaDataClass);
+    const sc = fd.add(fdContents).readPointer();
+    if (!sc.isNull()) {
+      const n = api.arrayLength(sc);
+      const ec = api.classElementClass(api.objectClass(sc));
+      const na = api.arrayNew(ec, n);
+      for (let i = 0; i < n; i++) na.add(16 + i * POINTER).writePointer(cloneNode(sc.add(16 + i * POINTER).readPointer()));
+      out.add(fdContents).writePointer(na);
+    }
+    return out;
+  }
+  function cloneNode(node) {
+    if (node.isNull()) return NULL;
+    const nk = api.objectClass(node);
+    const out = api.objectNew(nk);
+    const typeO = offset(nk, 'Type');
+    const valO = offset(nk, 'Value');
+    out.add(typeO).writeS32(node.add(typeO).readS32());
+    out.add(valO).writeS32(node.add(valO).readS32());
+    const ao = offset(nk, 'Arguments');
+    const sl = node.add(ao).readPointer();
+    if (sl.isNull()) {
+      out.add(ao).writePointer(NULL);
+    } else {
+      const lk = api.objectClass(sl);
+      const lo = listLayout(sl);
+      const si = sl.add(lo.items).readPointer();
+      const size = sl.add(lo.size).readS32();
+      const nl = api.objectNew(lk);
+      const ec = api.classElementClass(api.objectClass(si));
+      const ni = api.arrayNew(ec, api.arrayLength(si));
+      for (let i = 0; i < size; i++) ni.add(16 + i * POINTER).writePointer(cloneFd(si.add(16 + i * POINTER).readPointer()));
+      nl.add(lo.items).writePointer(ni);
+      nl.add(lo.size).writeS32(size);
+      nl.add(lo.ver).writeS32(0);
+      out.add(ao).writePointer(nl);
+    }
+    return out;
+  }
+  const clonedCode = api.objectNew(scriptCodeClass);
+  clonedCode.add(offset(scriptCodeClass, 'type_')).writeS32(nativeBuildTemplate.add(offset(scriptCodeClass, 'type_')).readS32());
+  clonedCode.add(offset(scriptCodeClass, 'rank_')).writeS32(nativeBuildTemplate.add(offset(scriptCodeClass, 'rank_')).readS32());
+  const cFd = cloneFd(nativeBuildTemplate.add(scFormula).readPointer());
+  clonedCode.add(scFormula).writePointer(cFd);
+  const sd = api.objectNew(scriptDataClass);
+  const ca = api.arrayNew(scriptCodeClass, 1);
+  ca.add(16).writePointer(clonedCode);
+  sd.add(offset(scriptDataClass, 'Codes')).writePointer(ca);
+
+  const cc0 = cFd.add(fdContents).readPointer().add(16).readPointer();
+  const alist = cc0.add(offset(api.objectClass(cc0), 'Arguments')).readPointer();
+  const lo = listLayout(alist);
+  const aitem0 = alist.add(lo.items).readPointer().add(16).readPointer();
+  const ac0 = aitem0.add(fdContents).readPointer().add(16).readPointer();
+  ac0.add(offset(api.objectClass(ac0), 'Value')).writeS32(chipId);
+  return sd;
+}
+function unlockBuildingsNative(changes) {
+  const wanted = validateIdList(changes && changes.ids, 30);
+  const stateBefore = readMisc();
+  const byId = new Map();
+  for (const b of stateBefore.buildings) byId.set(b.id, b);
+  for (const id of wanted) {
+    if (!byId.has(id)) throw new Error('建筑 ID ' + id + ' 不存在，未入队');
+  }
+  const targets = wanted.filter(id => byId.get(id).state === 0);
+  const skipped = wanted.length - targets.length;
+  const ctorMethod = getMethod(delayScriptClass, '.ctor', 4);
+  const dsWait = offset(delayScriptClass, 'wait_');
+  const seInst = staticObject(scriptEngineClass, 'instance_');
+  if (seInst.isNull()) throw new Error('脚本引擎尚未初始化');
+  const dl = seInst.add(offset(scriptEngineClass, 'delayScripts_')).readPointer();
+  const addMethod = getMethod(api.objectClass(dl), 'Add', 1);
+
+  const prepared = [];
+  for (const id of targets) {
+    const sd = buildChipScriptData(id);
+    const mToStr = getMethod(scriptDataClass, 'ToString', 0);
+    const ex0 = Memory.alloc(POINTER);
+    ex0.writePointer(NULL);
+    const ts = api.runtimeInvoke(mToStr, sd, NULL, ex0);
+    const scriptText = ex0.readPointer().isNull() ? managedString(ts) : '';
+    if (scriptText.indexOf('(' + id + ')') < 0) throw new Error('原生脚本校验失败：' + scriptText);
+
+    const ds = api.objectNew(delayScriptClass);
+    const argiArr = api.arrayNew(int32Class, 16);
+    const cArgs = Memory.alloc(POINTER * 4);
+    cArgs.add(0).writePointer(sd);
+    cArgs.add(POINTER).writePointer(NULL);
+    cArgs.add(2 * POINTER).writePointer(argiArr);
+    const lineBuf = Memory.alloc(4);
+    lineBuf.writeS32(0);
+    cArgs.add(3 * POINTER).writePointer(lineBuf);
+    const ex1 = Memory.alloc(POINTER);
+    ex1.writePointer(NULL);
+    api.runtimeInvoke(ctorMethod, ds, cArgs, ex1);
+    if (!ex1.readPointer().isNull()) throw new Error('创建延迟脚本对象失败');
+    ds.add(dsWait).writeS32(0);
+    prepared.push({ds, scriptText});
+  }
+  for (const item of prepared) {
+    const aArgs = Memory.alloc(POINTER);
+    aArgs.writePointer(item.ds);
+    const ex = Memory.alloc(POINTER);
+    ex.writePointer(NULL);
+    api.runtimeInvoke(addMethod, dl, aArgs, ex);
+    if (!ex.readPointer().isNull()) throw new Error('加入原生脚本队列失败');
+  }
+  const state = readMisc();
+  state.nativeQueued = prepared.length;
+  state.nativeSkipped = skipped;
+  state.nativeTexts = prepared.map(item => item.scriptText);
+  return state;
+}
+
 function readState() {
   const people = humans().map(readHuman);
   const itemData = readItems();
@@ -646,7 +975,7 @@ function readState() {
     itemMaximum: itemData.maximum
   };
 }
-rpc.exports = {readState, readResources, applyResources, applyHighSpeed, applyLessonBoost, restoreLessonBoost, applyHuman, applyStudentsFit, applyTeacherSkill, readItems, applyItems};
+rpc.exports = {readState, readResources, applyResources, applyHighSpeed, applyLessonBoost, restoreLessonBoost, applyHuman, applyStudentsFit, applyTeacherSkill, readItems, applyItems, readMisc, applyBuildingState, unlockBuildingsNative};
 """
 IL2CPP_SCRIPT = (
     IL2CPP_SCRIPT.replace("__PARAM_MAX__", str(PARAM_MAX))
@@ -813,6 +1142,22 @@ class IL2CPPGame:
             "value": value,
             "safeMax": safe_max,
         })
+
+    def read_misc(self):
+        for attempt in range(4):
+            state = self._exports().read_misc()
+            names = [item["name"] for item in state["buildings"]] + [item["name"] for item in state["trophies"]]
+            if all(name and "\ufffd" not in name for name in names):
+                break
+            if attempt < 3:
+                time.sleep(0.2)
+        return state
+
+    def set_buildings_unlocked(self, ids, unlocked):
+        return self._write("apply_building_state", {"ids": list(ids), "unlocked": bool(unlocked)})
+
+    def unlock_buildings_native(self, ids):
+        return self._write("unlock_buildings_native", {"ids": list(ids)})
 
     def close(self):
         script = self.script
